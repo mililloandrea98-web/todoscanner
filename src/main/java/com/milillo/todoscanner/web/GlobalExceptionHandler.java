@@ -5,6 +5,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
+import java.io.UncheckedIOException;
 import java.util.Map;
 
 /**
@@ -30,5 +31,19 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Map<String, String>> handleIllegalArgument(IllegalArgumentException e) {
         return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+    }
+
+    /**
+     * Handles {@link UncheckedIOException} thrown when the directory tree can't be walked
+     * (e.g. a permissions error, or a file/directory removed concurrently mid-scan), converting
+     * it into a client-safe error response instead of Spring's default {@code 500} error page.
+     *
+     * @param e the exception thrown while walking the filesystem; its {@link Throwable#getMessage()}
+     *          is surfaced verbatim to the client
+     * @return a {@code 500 Internal Server Error} with a {@code {"error": message}} JSON body
+     */
+    @ExceptionHandler(UncheckedIOException.class)
+    public ResponseEntity<Map<String, String>> handleUncheckedIO(UncheckedIOException e) {
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
     }
 }

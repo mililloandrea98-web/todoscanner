@@ -38,13 +38,18 @@ public class TodoScanController {
      * <p>
      * Example: {@code GET /api/todos?path=C:/projects/my-repo}.
      *
-     * @param path absolute path of the directory to scan
+     * @param path absolute path of the directory to scan; must be an absolute filesystem path
      * @return matches grouped by file, sorted by relative path; a {@code 400} response with a
-     *         JSON {@code {"error": ...}} body is returned instead if {@code path} does not
-     *         point to a directory (see {@link com.milillo.todoscanner.web.GlobalExceptionHandler})
+     *         JSON {@code {"error": ...}} body is returned instead if {@code path} is not
+     *         absolute or does not point to a directory
+     *         (see {@link com.milillo.todoscanner.web.GlobalExceptionHandler})
      */
     @GetMapping("/api/todos")
     public List<FileTodos> scan(@RequestParam String path) {
-        return todoScannerService.scan(Path.of(path));
+        Path resolved = Path.of(path);
+        if (!resolved.isAbsolute()) {
+            throw new IllegalArgumentException("Path must be absolute: " + path);
+        }
+        return todoScannerService.scan(resolved);
     }
 }

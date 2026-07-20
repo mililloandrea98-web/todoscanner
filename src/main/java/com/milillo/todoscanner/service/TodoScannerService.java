@@ -6,15 +6,19 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.MalformedInputException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 /**
  * Recursively scans a directory for TODO/FIXME comments and groups the results by file.
@@ -49,12 +53,13 @@ public class TodoScannerService {
     /**
      * Scans {@code rootDir} for TODO/FIXME comments.
      * <p>
-     * Walks the directory tree rooted at {@code rootDir} (via {@code Files.walk}),
-     * skipping any path that has an ignored directory name (see {@link #IGNORED_DIR_NAMES})
-     * as one of its components. Each remaining regular file is read as text and scanned
-     * line by line for the {@link #TODO_PATTERN}; files that fail to read as text (e.g.
-     * binaries, or files with an unsupported encoding) are silently skipped rather than
-     * aborting the whole scan. Files with no matches are omitted from the result.
+     * Walks the directory tree rooted at {@code rootDir} (via {@link Files#walkFileTree}),
+     * pruning any directory named in {@link #IGNORED_DIR_NAMES} so its contents are never
+     * visited at all (as opposed to being visited and then filtered out afterwards). Each
+     * remaining regular file is read as text and scanned line by line for the
+     * {@link #TODO_PATTERN}; files that fail to decode as UTF-8 are retried as ISO-8859-1
+     * (see {@link #scanFile}), and files that still can't be read are silently skipped
+     * rather than aborting the whole scan. Files with no matches are omitted from the result.
      *
      * @param rootDir directory to scan, walked recursively
      * @return one {@link FileTodos} per file containing at least one match, sorted by relative path
@@ -68,60 +73,70 @@ public class TodoScannerService {
 
         List<FileTodos> results = new ArrayList<>();
 
-        try (Stream<Path> paths = Files.walk(rootDir)) {
-            paths.filter(Files::isRegularFile)
-                    .filter(path -> !isInIgnoredDir(rootDir, path))
-                    .sorted(Comparator.comparing(rootDir::relativize, TodoScannerService::compareRelativePaths))
-                    .forEach(file -> {
+        try {
+            Files.walkFileTree(rootDir, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (!dir.equals(rootDir) && IGNORED_DIR_NAMES.contains(dir.getFileName().toString())) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    if (attrs.isRegularFile()) {
                         List<TodoItem> items = scanFile(file);
                         if (!items.isEmpty()) {
                             results.add(new FileTodos(rootDir.relativize(file).toString(), items));
                         }
-                    });
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    // Unreadable file (e.g. permission denied, deleted mid-walk); skip it.
+                    return FileVisitResult.CONTINUE;
+                }
+            });
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to walk directory: " + rootDir, e);
         }
 
+        results.sort(Comparator.comparing(FileTodos::filePath));
         return results;
     }
 
     /**
-     * Checks whether {@code file} lives under any directory named in {@link #IGNORED_DIR_NAMES},
-     * relative to {@code rootDir}. Used to prune ignored subtrees before they're scanned.
-     *
-     * @param rootDir root of the scan; {@code file} is relativized against it before inspection
-     * @param file    candidate file being considered for scanning
-     * @return {@code true} if any path segment between {@code rootDir} and {@code file} is an ignored directory name
-     */
-    private boolean isInIgnoredDir(Path rootDir, Path file) {
-        Path relative = rootDir.relativize(file);
-        for (Path part : relative) {
-            if (IGNORED_DIR_NAMES.contains(part.toString())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * Reads {@code file} as text and scans it line by line for {@link #TODO_PATTERN} matches.
-     * Failure to read the file (binary content, unsupported encoding, I/O error) is treated as
-     * "no matches" rather than propagated, so a single unreadable file doesn't fail the whole scan.
+     * Decoding is attempted as UTF-8 first; if the file contains a byte sequence that isn't
+     * valid UTF-8 (e.g. a UTF-16 or Windows-1252-encoded file), it is retried as ISO-8859-1,
+     * which maps every byte to a character and therefore never fails to decode, so text-like
+     * files in a non-UTF-8 encoding are still scanned instead of being silently dropped.
+     * Failure to read the file at all (I/O error) is treated as "no matches" rather than
+     * propagated, so a single unreadable file doesn't fail the whole scan.
      *
      * @param file regular file to scan; assumed to already be outside any ignored directory
      * @return matches found in {@code file}, in ascending line-number order, or an empty list
-     *         if the file can't be read as text
+     *         if the file can't be read
      */
     private List<TodoItem> scanFile(Path file) {
-        List<TodoItem> items = new ArrayList<>();
         List<String> lines;
         try {
             lines = Files.readAllLines(file);
-        } catch (IOException | UncheckedIOException e) {
-            // Binary or unreadable file (e.g. non-UTF8 content); skip it.
-            return items;
+        } catch (MalformedInputException e) {
+            try {
+                lines = Files.readAllLines(file, StandardCharsets.ISO_8859_1);
+            } catch (IOException retryFailure) {
+                return List.of();
+            }
+        } catch (IOException e) {
+            // Binary or otherwise unreadable file; skip it.
+            return List.of();
         }
 
+        List<TodoItem> items = new ArrayList<>();
         for (int i = 0; i < lines.size(); i++) {
             Matcher matcher = TODO_PATTERN.matcher(lines.get(i));
             if (matcher.find()) {
@@ -131,17 +146,5 @@ public class TodoScannerService {
             }
         }
         return items;
-    }
-
-    /**
-     * Lexicographically compares two relative paths by their string form, used to produce
-     * a deterministic, alphabetical file order in the scan results.
-     *
-     * @param a first relative path
-     * @param b second relative path
-     * @return a negative, zero, or positive value per {@link String#compareTo(String)} on {@code a} vs {@code b}
-     */
-    private static int compareRelativePaths(Path a, Path b) {
-        return a.toString().compareTo(b.toString());
     }
 }

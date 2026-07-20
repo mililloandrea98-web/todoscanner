@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -106,5 +107,34 @@ class TodoScannerServiceTest {
                 .containsExactly(
                         new TodoItem("TODO", 2, "first thing"),
                         new TodoItem("FIXME", 4, "second thing"));
+    }
+
+    @Test
+    void doesNotDescendIntoIgnoredDirectories() throws IOException {
+        Path bigIgnoredDir = tempDir.resolve("node_modules").resolve("nested");
+        Files.createDirectories(bigIgnoredDir);
+        Files.writeString(bigIgnoredDir.resolve("deep.js"), "// TODO deeply nested, should never be visited");
+
+        List<FileTodos> result = service.scan(tempDir);
+
+        assertThat(result)
+                .extracting(FileTodos::filePath)
+                .noneMatch(path -> path.contains("node_modules"));
+    }
+
+    @Test
+    void stillFindsTodosInNonUtf8EncodedFiles() throws IOException {
+        Path dir = tempDir.resolve("encoding");
+        Files.createDirectories(dir);
+        // "café" written as Windows-1252/ISO-8859-1 bytes is not valid UTF-8.
+        Files.write(dir.resolve("Legacy.java"),
+                "// TODO café edge case\n".getBytes(StandardCharsets.ISO_8859_1));
+
+        List<FileTodos> result = service.scan(dir);
+
+        assertThat(result).hasSize(1);
+        assertThat(result.get(0).items())
+                .extracting(TodoItem::tag)
+                .containsExactly("TODO");
     }
 }
