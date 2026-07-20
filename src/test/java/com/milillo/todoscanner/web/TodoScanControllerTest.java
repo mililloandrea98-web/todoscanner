@@ -74,4 +74,11 @@ class TodoScanControllerTest {
         mockMvc.perform(get("/api/todos"))
                 .andExpect(status().isBadRequest());
     }
+
+    @Test
+    void returnsBadRequestWhenPathIsNotAbsolute() throws Exception {
+        mockMvc.perform(get("/api/todos").param("path", "relative/path"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Path must be absolute: relative/path"));
+    }
 }
